@@ -3,6 +3,7 @@
 
 #define MAX_RANK 16
 #define PAGE_SIZE (4 * 1024)
+#define MAX_PAGES (1 << 16)
 
 // Free list for each rank - using linked list embedded in free blocks
 typedef struct free_block {
@@ -13,11 +14,14 @@ static free_block_t *free_lists[MAX_RANK + 1];
 static void *memory_start;
 static int total_pages;
 
-// Track the rank of each allocated block (0 means not allocated)
-static char page_ranks[1 << 16]; // Max 65536 pages for 16 ranks
+// Track the rank of each block's start page
+// 0 means not a block start or free
+// Positive value = allocated block of that rank starting here
+// Negative value = free block of that rank starting here (stored as -rank)
+static char page_info[MAX_PAGES];
 
 // Helper function to get page index from pointer
-static int get_page_index(void *p) {
+static inline int get_page_index(void *p) {
     if (p == NULL || p < memory_start) return -1;
     long offset = (char*)p - (char*)memory_start;
     if (offset < 0 || offset % PAGE_SIZE != 0) return -1;
@@ -27,44 +31,38 @@ static int get_page_index(void *p) {
 }
 
 // Helper function to get pointer from page index
-static void *get_page_ptr(int idx) {
+static inline void *get_page_ptr(int idx) {
     return (char*)memory_start + (long)idx * PAGE_SIZE;
 }
 
 // Helper function to calculate buddy page index
-static int get_buddy_index(int page_index, int rank) {
+static inline int get_buddy_index(int page_index, int rank) {
     int block_size = (1 << (rank - 1)); // Number of pages in this rank
     return page_index ^ block_size;
 }
 
 // Add block to free list (at front)
 static void add_to_free_list(void *p, int rank) {
+    int page_idx = get_page_index(p);
+    page_info[page_idx] = -rank; // Mark as free block start
+
     free_block_t *block = (free_block_t*)p;
     block->next = free_lists[rank];
     free_lists[rank] = block;
 }
 
 // Remove a specific block from free list
-static int remove_from_free_list(void *p, int rank) {
+static void remove_from_free_list(void *p, int rank) {
     free_block_t **current = &free_lists[rank];
     while (*current != NULL) {
         if ((void*)*current == p) {
             *current = (*current)->next;
-            return 0;
+            int page_idx = get_page_index(p);
+            page_info[page_idx] = 0; // Clear the marker
+            return;
         }
         current = &((*current)->next);
     }
-    return -1; // Not found
-}
-
-// Check if a block is in the free list
-static int is_in_free_list(void *p, int rank) {
-    free_block_t *current = free_lists[rank];
-    while (current != NULL) {
-        if ((void*)current == p) return 1;
-        current = current->next;
-    }
-    return 0;
 }
 
 int init_page(void *p, int pgcount) {
@@ -76,9 +74,9 @@ int init_page(void *p, int pgcount) {
         free_lists[i] = NULL;
     }
 
-    // Initialize page ranks
-    for (int i = 0; i < (1 << 16); i++) {
-        page_ranks[i] = 0;
+    // Initialize page info
+    for (int i = 0; i < MAX_PAGES; i++) {
+        page_info[i] = 0;
     }
 
     // Add initial blocks to free list, using largest possible blocks
@@ -127,6 +125,9 @@ void *alloc_pages(int rank) {
         void *block = (void*)free_lists[found_rank];
         free_lists[found_rank] = free_lists[found_rank]->next;
 
+        int page_idx = get_page_index(block);
+        page_info[page_idx] = 0; // Clear old marker
+
         // Split into two buddies of rank (found_rank - 1)
         found_rank--;
         int half_size = (1 << (found_rank - 1)); // Pages in each half
@@ -134,8 +135,7 @@ void *alloc_pages(int rank) {
         void *right_buddy = (char*)block + half_size * PAGE_SIZE;
 
         // Add both buddies to the lower rank list
-        // Add right buddy first, then left buddy, so left buddy is at front
-        // This ensures left-to-right allocation order
+        // Add right first, then left, so left is allocated first
         add_to_free_list(right_buddy, found_rank);
         add_to_free_list(left_buddy, found_rank);
     }
@@ -144,9 +144,9 @@ void *alloc_pages(int rank) {
     void *result = (void*)free_lists[rank];
     free_lists[rank] = free_lists[rank]->next;
 
-    // Mark pages as allocated with this rank
+    // Mark as allocated
     int page_index = get_page_index(result);
-    page_ranks[page_index] = rank;
+    page_info[page_index] = rank; // Positive = allocated
 
     return result;
 }
@@ -158,13 +158,13 @@ int return_pages(void *p) {
     }
 
     // Check if this page is actually allocated
-    int rank = page_ranks[page_index];
-    if (rank == 0) {
+    int rank = page_info[page_index];
+    if (rank <= 0) {
         return -EINVAL;
     }
 
-    // Clear the allocation
-    page_ranks[page_index] = 0;
+    // Clear the allocation marker
+    page_info[page_index] = 0;
 
     // Try to merge with buddy repeatedly
     while (rank < MAX_RANK) {
@@ -176,13 +176,13 @@ int return_pages(void *p) {
             break;
         }
 
-        // Check if buddy is free (in the free list for this rank)
-        void *buddy_ptr = get_page_ptr(buddy_page_index);
-        if (!is_in_free_list(buddy_ptr, rank)) {
+        // Check if buddy is free with the same rank
+        if (page_info[buddy_page_index] != -rank) {
             break;
         }
 
         // Remove buddy from free list
+        void *buddy_ptr = get_page_ptr(buddy_page_index);
         remove_from_free_list(buddy_ptr, rank);
 
         // Merge: the merged block starts at the lower address
@@ -207,8 +207,9 @@ int query_ranks(void *p) {
     }
 
     // If the page is allocated, return its rank
-    if (page_ranks[page_index] != 0) {
-        return page_ranks[page_index];
+    int info = page_info[page_index];
+    if (info > 0) {
+        return info;
     }
 
     // If not allocated, find which free block it belongs to
@@ -217,9 +218,8 @@ int query_ranks(void *p) {
         int block_size = (1 << (r - 1));
         // Calculate the start of the block this page would be in
         int block_start = (page_index / block_size) * block_size;
-        void *block_ptr = get_page_ptr(block_start);
 
-        if (is_in_free_list(block_ptr, r)) {
+        if (page_info[block_start] == -r) {
             return r;
         }
     }
