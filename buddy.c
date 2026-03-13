@@ -5,9 +5,10 @@
 #define PAGE_SIZE (4 * 1024)
 #define MAX_PAGES (1 << 16)
 
-// Free list for each rank - using linked list embedded in free blocks
+// Doubly-linked list for efficient removal
 typedef struct free_block {
     struct free_block *next;
+    struct free_block *prev;
 } free_block_t;
 
 static free_block_t *free_lists[MAX_RANK + 1];
@@ -48,21 +49,31 @@ static void add_to_free_list(void *p, int rank) {
 
     free_block_t *block = (free_block_t*)p;
     block->next = free_lists[rank];
+    block->prev = NULL;
+
+    if (free_lists[rank] != NULL) {
+        free_lists[rank]->prev = block;
+    }
     free_lists[rank] = block;
 }
 
-// Remove a specific block from free list
+// Remove a specific block from free list - O(1) with doubly-linked list
 static void remove_from_free_list(void *p, int rank) {
-    free_block_t **current = &free_lists[rank];
-    while (*current != NULL) {
-        if ((void*)*current == p) {
-            *current = (*current)->next;
-            int page_idx = get_page_index(p);
-            page_info[page_idx] = 0; // Clear the marker
-            return;
-        }
-        current = &((*current)->next);
+    free_block_t *block = (free_block_t*)p;
+
+    if (block->prev != NULL) {
+        block->prev->next = block->next;
+    } else {
+        // This is the head of the list
+        free_lists[rank] = block->next;
     }
+
+    if (block->next != NULL) {
+        block->next->prev = block->prev;
+    }
+
+    int page_idx = get_page_index(p);
+    page_info[page_idx] = 0; // Clear the marker
 }
 
 int init_page(void *p, int pgcount) {
@@ -123,7 +134,12 @@ void *alloc_pages(int rank) {
     while (found_rank > rank) {
         // Take a block from the current rank
         void *block = (void*)free_lists[found_rank];
+
+        // Remove from list (update head)
         free_lists[found_rank] = free_lists[found_rank]->next;
+        if (free_lists[found_rank] != NULL) {
+            free_lists[found_rank]->prev = NULL;
+        }
 
         int page_idx = get_page_index(block);
         page_info[page_idx] = 0; // Clear old marker
@@ -143,6 +159,9 @@ void *alloc_pages(int rank) {
     // Now allocate from the correct rank
     void *result = (void*)free_lists[rank];
     free_lists[rank] = free_lists[rank]->next;
+    if (free_lists[rank] != NULL) {
+        free_lists[rank]->prev = NULL;
+    }
 
     // Mark as allocated
     int page_index = get_page_index(result);
@@ -181,7 +200,7 @@ int return_pages(void *p) {
             break;
         }
 
-        // Remove buddy from free list
+        // Remove buddy from free list - O(1) now!
         void *buddy_ptr = get_page_ptr(buddy_page_index);
         remove_from_free_list(buddy_ptr, rank);
 
