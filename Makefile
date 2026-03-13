@@ -1,3 +1,3 @@
 .PHONY: all
 all:
-	gcc -o code main.c buddy.c
+	gcc -o code main.c buddy.c -Wno-int-conversion
